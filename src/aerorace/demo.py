@@ -26,7 +26,7 @@ def run(episodes: int = 5, seed: int = 0) -> None:
             obs, reward, terminated, truncated, info = env.step(action)
             total += reward
             done = terminated or truncated
-        print(f"эпизод {ep:>2} | награда {total:8.2f} | ворот пройдено {info['gate_idx']}/{env.cfg.n_gates}")
+        print(f"эпизод {ep:>2} | награда {total:8.2f} | ворот пройдено {info['gate_idx']}/{info['n_gates']}")
 
     env.close()
 
