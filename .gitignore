@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# C++ / CMake
+native/build/
+*.so
+*.o
+*.obj
+
+# Модели и логи обучения (артефакты, не в репозиторий)
+models/*.zip
+runs/
+tensorboard/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store

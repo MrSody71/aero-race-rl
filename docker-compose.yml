@@ -1,0 +1,9 @@
+services:
+  aerorace:
+    build: .
+    image: aerorace:latest
+    volumes:
+      - ./models:/app/models
+      - ./runs:/app/runs
+    # по умолчанию — демо; для обучения переопредели command:
+    # command: ["python", "-m", "aerorace.train", "--timesteps", "200000"]
