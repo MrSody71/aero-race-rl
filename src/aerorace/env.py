@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import gymnasium as gym
@@ -32,6 +33,7 @@ class AeroRaceEnv(gym.Env):
         self.observation_space = spaces.Box(low=-high, high=high, dtype=np.float32)
 
         self.state = np.zeros(pb.STATE_DIM, dtype=np.float64)
+        self._n_gates: int = self.cfg.n_gates  # фактическое число ворот в текущем эпизоде
         self.gates: np.ndarray = np.zeros((self.cfg.n_gates, 2), dtype=np.float64)
         self.gate_idx = 0
         self.steps = 0
@@ -43,7 +45,7 @@ class AeroRaceEnv(gym.Env):
         return float(np.hypot(self.cfg.width, self.cfg.height))
 
     def _next_gate(self) -> np.ndarray:
-        return self.gates[min(self.gate_idx, self.cfg.n_gates - 1)]
+        return self.gates[min(self.gate_idx, self._n_gates - 1)]
 
     def _dist_to_gate(self) -> float:
         return float(np.hypot(*(self._next_gate() - self.state[:2])))
@@ -61,22 +63,67 @@ class AeroRaceEnv(gym.Env):
                 np.sin(h),
                 np.cos(h),
                 self._dist_to_gate() / diag,
-                self.gate_idx / self.cfg.n_gates,
+                self.gate_idx / self._n_gates,
             ],
             dtype=np.float32,
         )
 
     # ------------------------------------------------------------------ API
+    def _make_track(self) -> np.ndarray:
+        """Параметрический генератор трассы-петли.
+
+        Ворота равномерно расставляются по эллипсу с небольшим угловым и
+        позиционным джиттером, чтобы трасса выглядела органично, но оставалась
+        связной. Всё через self.np_random — детерминизм гарантирован seed'ом.
+        """
+        n = self._n_gates
+        w, h = self.cfg.width, self.cfg.height
+        margin = self.cfg.gate_radius * 2.5
+
+        # центр и полуоси эллипса
+        cx = self.np_random.uniform(w * 0.35, w * 0.65)
+        cy = self.np_random.uniform(h * 0.35, h * 0.65)
+        rx = self.np_random.uniform(w * 0.22, w * 0.38)
+        ry = self.np_random.uniform(h * 0.22, h * 0.38)
+
+        # равномерные углы + малый угловой джиттер (не меняет порядок обхода)
+        base_angles = np.linspace(0.0, 2 * math.pi, n, endpoint=False)
+        angle_jitter = self.np_random.uniform(-0.18, 0.18, size=n)
+        angles = base_angles + angle_jitter
+
+        # позиции на эллипсе + пространственный джиттер
+        jitter_scale = min(rx, ry) * 0.12
+        xs = cx + rx * np.cos(angles) + self.np_random.uniform(-jitter_scale, jitter_scale, n)
+        ys = cy + ry * np.sin(angles) + self.np_random.uniform(-jitter_scale, jitter_scale, n)
+
+        xs = xs.clip(margin, w - margin)
+        ys = ys.clip(margin, h - margin)
+        return np.stack([xs, ys], axis=1)
+
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
-        m = 0.15  # отступ ворот от краёв
-        xs = self.np_random.uniform(self.cfg.width * m, self.cfg.width * (1 - m), self.cfg.n_gates)
-        ys = self.np_random.uniform(self.cfg.height * m, self.cfg.height * (1 - m), self.cfg.n_gates)
-        self.gates = np.stack([xs, ys], axis=1)
 
-        self.state = np.array(
-            [self.cfg.width / 2, self.cfg.height / 2, 0.0, 0.0, 0.0], dtype=np.float64
-        )
+        # число ворот варьируется 4–6 (или фиксируется cfg, если вне диапазона)
+        lo = max(4, min(self.cfg.n_gates, 4))
+        hi = min(6, max(self.cfg.n_gates, 6))
+        self._n_gates = int(self.np_random.integers(lo, hi + 1))
+
+        self.gates = self._make_track()
+
+        # старт — позади ворот 0, heading направлен к ним
+        g0 = self.gates[0]
+        g1 = self.gates[1]
+        approach_angle = math.atan2(float(g1[1] - g0[1]), float(g1[0] - g0[0]))
+        back_angle = approach_angle + math.pi
+        start_dist = self.cfg.gate_radius * 3.0
+        sx = float(g0[0]) + math.cos(back_angle) * start_dist
+        sy = float(g0[1]) + math.sin(back_angle) * start_dist
+        margin = self.cfg.gate_radius * 2.5
+        sx = float(np.clip(sx, margin, self.cfg.width - margin))
+        sy = float(np.clip(sy, margin, self.cfg.height - margin))
+        heading = math.atan2(float(g0[1]) - sy, float(g0[0]) - sx)
+
+        self.state = np.array([sx, sy, 0.0, 0.0, heading], dtype=np.float64)
         self.gate_idx = 0
         self.steps = 0
         self._prev_dist = self._dist_to_gate()
@@ -96,11 +143,20 @@ class AeroRaceEnv(gym.Env):
         reward += (self._prev_dist - dist) * self.cfg.progress_reward
         self._prev_dist = dist
 
+        # бонус за выравнивание курса к следующим воротам
+        # cos(angle_error) = dot(heading_vec, gate_dir_unit) ∈ [-1, 1]
+        # прибавляем только положительную часть — нет штрафа за разворот
+        if dist > 0 and self.cfg.align_bonus > 0:
+            x, y, _, _, h = self.state
+            gx, gy = self._next_gate()
+            alignment = (math.cos(h) * (gx - x) + math.sin(h) * (gy - y)) / dist
+            reward += self.cfg.align_bonus * max(0.0, float(alignment))
+
         # прохождение ворот
         if dist < self.cfg.gate_radius:
             reward += self.cfg.gate_bonus
             self.gate_idx += 1
-            if self.gate_idx >= self.cfg.n_gates:
+            if self.gate_idx >= self._n_gates:
                 terminated = True  # трасса пройдена
             else:
                 self._prev_dist = self._dist_to_gate()
@@ -112,7 +168,7 @@ class AeroRaceEnv(gym.Env):
             terminated = True
 
         truncated = self.steps >= self.cfg.max_steps
-        info = {"gate_idx": self.gate_idx, "backend": pb.BACKEND}
+        info = {"gate_idx": self.gate_idx, "n_gates": self._n_gates, "backend": pb.BACKEND}
 
         if self.render_mode == "human":
             self.render()
